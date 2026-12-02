@@ -4,6 +4,7 @@ from gui.screens.builder_screen import BuilderScreen
 from gui.screens.library_screen import LibraryScreen
 from gui.widgets.app_header import AppHeader
 from gui.widgets.fit import CurrentStack
+from gui.dialogs.plan360_form_dialog import Plan360FormDialog
 from src.advisors import refresh_outdated_split
 
 SCREEN_BUILDER = 0
@@ -70,6 +71,7 @@ class MainWindow(QMainWindow):
         self._first_run_pending = self.library_screen.setup_pending()
 
         self.header.library_clicked.connect(self._toggle_library)
+        self.header.plan360_form_requested.connect(self._open_plan360_form)
         self.library_screen.status_changed.connect(self._on_library_status)
         self.library_screen.template_ready_changed.connect(self._sync_builder)
         self.library_screen.setup_finished.connect(self._on_setup_finished)
@@ -80,7 +82,7 @@ class MainWindow(QMainWindow):
 
         if self._first_run_pending:
             self._show_library()
-            self.header.library_button.setVisible(False)
+            self.header.set_navigation_visible(False)
         else:
             self._show_builder()
 
@@ -98,6 +100,10 @@ class MainWindow(QMainWindow):
         self.header.show_back_button()
         self.header.set_dot_visible(False)
 
+    def _open_plan360_form(self):
+        # Nothing to do with the report in progress, so it runs on its own.
+        Plan360FormDialog(self.settings, self).exec()
+
     def _toggle_library(self):
         if self.stack.currentIndex() == SCREEN_LIBRARY:
             self._show_builder()
@@ -114,7 +120,7 @@ class MainWindow(QMainWindow):
         # Only the user's own Continue gets them out of first-time setup --
         # a finished scan alone isn't enough, the other files are needed too.
         self._first_run_pending = False
-        self.header.library_button.setVisible(True)
+        self.header.set_navigation_visible(True)
         self._show_builder()
 
     def _sync_builder(self, *_):

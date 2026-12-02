@@ -367,6 +367,22 @@ QPushButton[class="header-button"]:focus {{
     border: 1px solid {ACCENT};
 }}
 
+QMenu {{
+    background: {SURFACE};
+    border: 1px solid {BORDER_STRONG};
+    padding: 4px;
+}}
+
+QMenu::item {{
+    padding: 8px 18px 8px 10px;
+    border-radius: 4px;
+}}
+
+QMenu::item:selected {{
+    background: {ACCENT_TINT};
+    color: {ACCENT_TEXT};
+}}
+
 /* ---- Frames and chrome ---- */
 
 QFrame[class="header"] {{
