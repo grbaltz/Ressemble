@@ -72,6 +72,11 @@ def _resolve_arial():
 
 
 MODEL_PATTERN = re.compile(r"Model:\s*(.+)")
+# "Income Ladder (5-Year Treasury)" / "Laddered Income (3-Year Corporate)"
+LADDER_MODEL_PATTERN = re.compile(
+    r"^(?:Income Ladder|Laddered Income)\s*\(\s*(\d+)[- ]Year\s+(Corporate|Treasury)\s*\)$",
+    re.IGNORECASE,
+)
 
 # Which template slots belong to each optional section of the report.
 # Neither source is required: a meeting with no financial plan update has
@@ -388,9 +393,10 @@ def bd_folder_pages(pages):
     # occurrence; it still only gets a tear sheet that first time, however
     # many accounts later the repeat turns up.
     #
-    # Accounts with no tear sheet (no model found, or a model like 70/30
-    # with no tear sheet file) all go first, so they aren't wedged in
-    # among the tear-sheet pie charts; each group keeps the sorted order.
+    # Accounts with no tear sheet (no model found, or a model like Aperio
+    # or Custom with no tear sheet file) all go first -- straight after the
+    # "By Individual Account" title page -- so they aren't wedged in among
+    # the tear-sheet pie charts; each group keeps the sorted order.
     tear_sheets = {}
     without_sheet, with_sheet = [], []
     for p in sorted_pages:
@@ -507,8 +513,25 @@ def extract_account_model(pdf_path):
     match = MODEL_PATTERN.search(text)
     return match.group(1).strip() if match else None
 
+def tear_sheet_slug_for_model(model):
+    """The file slug a model's tear sheet is stored under.
+
+    Most models are named identically on the account page and the tear
+    sheet ("Balanced Income" -> balanced_income). The laddered-income
+    models are the exception: the account page calls them "Income Ladder
+    (5-Year Treasury)" while the tear sheet is titled "Laddered Income /
+    5-Year Treasury" and filed as laddered_income_5y_treasury (see
+    src/tear_sheets.py), so those names have to be translated."""
+    ladder = LADDER_MODEL_PATTERN.match(model.strip())
+    if ladder:
+        years, kind = ladder.groups()
+        return f"laddered_income_{years}y_{kind.lower()}"
+
+    return model.lower().replace(" ", "_")
+
+
 def find_tear_sheet_for_model(model):
-    slug = model.lower().replace(" ", "_")
+    slug = tear_sheet_slug_for_model(model)
     tear_sheet = TEAR_SHEETS_PATH / f"{slug}.pdf"
 
     if not tear_sheet.exists():

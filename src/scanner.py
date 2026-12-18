@@ -660,6 +660,50 @@ def get_emx_order(log=None, progress=None):
 
     log(f"EMX pages ready ({total} page{'s' if total != 1 else ''}).")
 
+def _holdings_value(page):
+    """The last figure in a holdings page's "Value ($)" column -- the
+    account's total on its final page -- or None if there isn't one."""
+    matches = page.search_for("Value ($)")
+    if not matches:
+        return None
+
+    header = matches[0]
+    column_rect = pymupdf.Rect(header.x0 - 5, header.y1, header.x1 + 5, page.rect.height)
+    numbers = re.findall(r'\d[\d,]*', page.get_text("text", clip=column_rect))
+    return int(numbers[-1].replace(",", "")) if numbers else None
+
+
+def _holding_names(page):
+    """Holding names down the left column of a holdings page, in order.
+    They're printed in capitals, which is what tells them apart from the
+    section labels and the footnote."""
+    matches = page.search_for("Symbol")
+    if not matches:
+        return []
+
+    symbol = matches[0]
+    column_rect = pymupdf.Rect(0, symbol.y1, symbol.x0 - 5, page.rect.height)
+    names = []
+    for line in page.get_text("text", clip=column_rect).split("\n"):
+        line = line.strip()
+        if line and re.search(r"[A-Za-z]", line) and line == line.upper() and not line.startswith("XXXX"):
+            names.append(line)
+    return names
+
+
+def _owner_of_chain(chain, candidates):
+    """Which unfinished account page a run of continuation pages belongs
+    to. Holdings are listed alphabetically within an account, so the run
+    picks up after the last name its account page ends on; with nothing to
+    go on, the first candidate (source order) is used."""
+    first = next((n for n in chain[0]["names"]), None)
+    if first:
+        fits = [a for a in candidates if a["names"] and a["names"][-1] <= first]
+        if fits:
+            return max(fits, key=lambda a: a["names"][-1])
+    return candidates[0]
+
+
 def get_bd_order(log=None, progress=None):
     log = log or print
 
@@ -679,63 +723,120 @@ def get_bd_order(log=None, progress=None):
     bd1_dir.mkdir(exist_ok=True)
     bd2_dir.mkdir(exist_ok=True)
 
-    unsorted = []
-
     pages = sorted(split_dir.glob("*.pdf"), key=lambda x: numeric_key(x.name))
     total = len(pages)
     log(f"Sorting {total} Black Diamond page{'s' if total != 1 else ''} into overview vs. per-account…")
 
+    # Read everything needed from each page, then close it, before any
+    # move below touches the same file -- pymupdf.open() keeps the file
+    # open/memory-mapped, and moving a file a process still has open fails
+    # outright on Windows ("used by another process"), which is likely why
+    # this screen has been crashing: every page used to stay open through
+    # its own move.
+    infos = []
     for i, page_info in enumerate(pages):
         print(f"page_info: {numeric_key(page_info.name)[1]}")
         if progress:
             progress(i + 1, total)
 
-        # Read everything needed from this page, then close it, before
-        # any shutil.move() below touches the same file -- pymupdf.open()
-        # keeps the file open/memory-mapped, and moving a file a process
-        # still has open fails outright on Windows ("used by another
-        # process"), which is likely why this screen has been crashing:
-        # every page used to stay open through its own move.
         doc = pymupdf.open(page_info)
         page = doc[0]
 
         text = page.get_text()
         is_account_page = "Allocation and Return" in text
+        # A big account's holdings run onto further pages. Those carry the
+        # same table but not the "Allocation and Return - ..." title (nor
+        # the account name or model), so they have to be tied back to their
+        # account page or they'd be taken for overview pages.
+        is_continuation = not is_account_page and "Symbol" in text and "Value ($)" in text
 
-        total_value = None
-        if is_account_page:
-            matches = page.search_for("Value ($)")
-            if matches:
-                header = matches[0]
-                column_rect = pymupdf.Rect(
-                    header.x0 - 5,
-                    header.y1,
-                    header.x1 + 5,
-                    page.rect.height
-                )
-                column_text = page.get_text("text", clip=column_rect)
-                numbers = re.findall(r'\d[\d,]*', column_text)
-                if numbers:
-                    total_value = int(numbers[-1].replace(",", ""))
-
+        value = _holdings_value(page) if (is_account_page or is_continuation) else None
+        names = _holding_names(page) if value is not None else []
+        complete = "100.0%" in text
         doc.close()
 
-        if total_value is None:
+        if value is None:
+            kind = "overview"
             if is_account_page:
                 # Matched "Allocation and Return" and (usually) had a
                 # "Value ($)" column, but the value itself didn't parse --
                 # treat it as an overview page rather than crashing the
                 # whole report on one odd page.
                 log(f"Couldn't read a portfolio value on {page_info.name} -- treating it as an overview page.")
-            shutil.move(page_info, bd1_dir / page_info.name)
+        else:
+            kind = "account" if is_account_page else "continuation"
+
+        infos.append({"path": page_info, "kind": kind, "value": value, "names": names, "complete": complete})
+
+    accounts = [x for x in infos if x["kind"] == "account"]
+    continuations = [x for x in infos if x["kind"] == "continuation"]
+
+    # Group the continuation pages (in source order) into runs, each ending
+    # on the page that carries the account's 100.0% total row.
+    chains, run = [], []
+    for page_info in continuations:
+        run.append(page_info)
+        if page_info["complete"]:
+            chains.append(run)
+            run = []
+    if run:
+        chains.append(run)
+
+    unfinished = [a for a in accounts if not a["complete"]]
+    attached = {}   # id(account page) -> [continuation pages]
+    taken = set()
+    for chain in chains:
+        # With a single unfinished account everything belongs to it;
+        # otherwise each run goes to a different one.
+        candidates = unfinished if len(unfinished) == 1 else [a for a in unfinished if id(a) not in taken]
+        if not candidates:
+            log(f"Couldn't tell which account {chain[0]['path'].name} continues -- treating it as an overview page.")
+            for page_info in chain:
+                page_info["kind"] = "overview"
             continue
 
-        shutil.move(page_info, bd2_dir / page_info.name)
-        unsorted.append({"name": Path(page_info).name, "value": total_value})
+        owner = _owner_of_chain(chain, candidates)
+        taken.add(id(owner))
+        attached.setdefault(id(owner), []).extend(chain)
 
-    unsorted.sort(key=lambda x: x["value"], reverse=True)
+    for page_info in infos:
+        if page_info["kind"] == "overview":
+            shutil.move(page_info["path"], bd1_dir / page_info["path"].name)
 
-    pages = [bd2_dir / p["name"] for p in unsorted]
+    for account in accounts:
+        extra = attached.get(id(account), [])
+        target = bd2_dir / account["path"].name
+        shutil.move(account["path"], target)
+        if not extra:
+            continue
+
+        # One file per account, however many pages it runs to: the account
+        # page first, then its continuation pages. Everything downstream
+        # treats a bd2 file as an account (its model comes from the first
+        # page, the account count is the file count), so the whole account
+        # moves together with its tear sheet.
+        merged = pymupdf.open(target)
+        for part in extra:
+            piece = pymupdf.open(part["path"])
+            merged.insert_pdf(piece)
+            piece.close()
+        joined = target.with_name(f"joined_{target.name}")
+        merged.save(joined)
+        merged.close()
+        joined.replace(target)
+        for part in extra:
+            part["path"].unlink()
+
+        # The account's size is the total on its last page.
+        account["value"] = extra[-1]["value"]
+        log(f"Joined {len(extra)} continuation page{'s' if len(extra) != 1 else ''} to {target.name}.")
+
+    ranked = sorted(
+        ((bd2_dir / a["path"].name, a["value"]) for a in accounts),
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    pages = [path for path, _ in ranked]
 
     temps = []
 
@@ -747,4 +848,4 @@ def get_bd_order(log=None, progress=None):
     for i, tmp in enumerate(temps):
         tmp.rename(bd2_dir / f"{i}.pdf")
 
-    log(f"Black Diamond pages ready ({len(unsorted)} account page{'s' if len(unsorted) != 1 else ''}).")
+    log(f"Black Diamond pages ready ({len(accounts)} account{'s' if len(accounts) != 1 else ''}).")
